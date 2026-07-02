@@ -1,4 +1,6 @@
+import argparse
 import asyncio
+import ipaddress
 from dataclasses import dataclass
 from datetime import datetime
 from math import hypot
@@ -28,14 +30,10 @@ from shared.protocol import (
 )
 
 
-SERVER_HOST = "127.0.0.1"
-SERVER_PORT = 9000
 CLIENT_FPS = 60
 GAME_AREA_WIDTH = 800
 WINDOW_HEIGHT = 600
 DEBUG_PANEL_WIDTH = 280
-GAME_AREA_LEFT = DEBUG_PANEL_WIDTH
-GAME_AREA_RIGHT = GAME_AREA_LEFT + GAME_AREA_WIDTH
 WINDOW_WIDTH = GAME_AREA_WIDTH + DEBUG_PANEL_WIDTH * 2
 PLAYER_SIZE = 24
 BACKGROUND_COLOR = (28, 31, 36)
@@ -170,31 +168,43 @@ class CameraState:
         """Преобразует экранные координаты в мировые."""
         return round(x + self.offset_x), round(y + self.offset_y)
 
-    def center_on_player(self, player: PlayerState | None) -> None:
+    def center_on_player(
+        self,
+        player: PlayerState | None,
+        game_area_width: int,
+    ) -> None:
         """Центрирует камеру на текущем игроке."""
         if player is None:
             return
 
-        self.offset_x = player.x - GAME_AREA_WIDTH / 2
+        self.offset_x = player.x - game_area_width / 2
         self.offset_y = player.y - WINDOW_HEIGHT / 2
 
-    def center_on_player_once(self, player: PlayerState | None) -> None:
+    def center_on_player_once(
+        self,
+        player: PlayerState | None,
+        game_area_width: int,
+    ) -> None:
         """Один раз центрирует камеру на текущем игроке."""
         if self.is_centered_on_spawn or player is None:
             return
 
-        self.center_on_player(player)
+        self.center_on_player(player, game_area_width)
         self.is_centered_on_spawn = True
 
-    def tick(self, delta_seconds: float) -> None:
+    def tick(self, delta_seconds: float, game_area_rect: pygame.Rect) -> None:
         """Сдвигает камеру при толкании курсором краев окна."""
         mouse_x, mouse_y = pygame.mouse.get_pos()
         direction_x = 0
         direction_y = 0
 
-        if GAME_AREA_LEFT <= mouse_x <= GAME_AREA_LEFT + CAMERA_EDGE_MARGIN:
+        if game_area_rect.left <= mouse_x <= game_area_rect.left + CAMERA_EDGE_MARGIN:
             direction_x = -1
-        elif GAME_AREA_RIGHT - CAMERA_EDGE_MARGIN <= mouse_x <= GAME_AREA_RIGHT:
+        elif (
+            game_area_rect.right - CAMERA_EDGE_MARGIN
+            <= mouse_x
+            <= game_area_rect.right
+        ):
             direction_x = 1
 
         if mouse_y <= CAMERA_EDGE_MARGIN:
@@ -204,6 +214,14 @@ class CameraState:
 
         self.offset_x += direction_x * CAMERA_SCROLL_SPEED * delta_seconds
         self.offset_y += direction_y * CAMERA_SCROLL_SPEED * delta_seconds
+
+
+@dataclass(frozen=True)
+class ClientConfig:
+    """Хранит настройки подключения pygame-клиента к серверу."""
+
+    host: str
+    port: int
 
 
 class ClientState:
@@ -521,17 +539,49 @@ def player_color(player: PlayerState, is_own_player: bool) -> tuple[int, int, in
     return OTHER_PLAYER_COLOR
 
 
-def draw_grid(screen: pygame.Surface, camera: CameraState) -> None:
+def game_area_rect(state: ClientState) -> pygame.Rect:
+    """Возвращает текущие экранные границы игровой области."""
+    if state.debug_enabled:
+        return pygame.Rect(
+            DEBUG_PANEL_WIDTH,
+            0,
+            GAME_AREA_WIDTH,
+            WINDOW_HEIGHT,
+        )
+
+    return pygame.Rect(0, 0, WINDOW_WIDTH, WINDOW_HEIGHT)
+
+
+def clamp_mouse_to_game_area(game_area_rect: pygame.Rect) -> None:
+    """Ограничивает положение курсора пределами игровой области."""
+    mouse_x, mouse_y = pygame.mouse.get_pos()
+    clamped_x = min(max(mouse_x, game_area_rect.left), game_area_rect.right - 1)
+    clamped_y = min(max(mouse_y, game_area_rect.top), game_area_rect.bottom - 1)
+
+    if (clamped_x, clamped_y) != (mouse_x, mouse_y):
+        pygame.mouse.set_pos((clamped_x, clamped_y))
+
+
+def draw_grid(
+    screen: pygame.Surface,
+    camera: CameraState,
+    game_area_rect: pygame.Rect,
+) -> None:
     """Рисует фоновую сетку игрового поля."""
     start_x = -round(camera.offset_x) % GRID_STEP
     start_y = -round(camera.offset_y) % GRID_STEP
 
-    for x in range(start_x, GAME_AREA_WIDTH, GRID_STEP):
-        screen_x = GAME_AREA_LEFT + x
+    for x in range(start_x, game_area_rect.width, GRID_STEP):
+        screen_x = game_area_rect.left + x
         pygame.draw.line(screen, GRID_COLOR, (screen_x, 0), (screen_x, WINDOW_HEIGHT))
 
     for y in range(start_y, WINDOW_HEIGHT, GRID_STEP):
-        pygame.draw.line(screen, GRID_COLOR, (GAME_AREA_LEFT, y), (GAME_AREA_RIGHT, y))
+        pygame.draw.line(
+            screen,
+            GRID_COLOR,
+            (game_area_rect.left, y),
+            (game_area_rect.right, y),
+        )
 
 
 def draw_player(
@@ -540,11 +590,12 @@ def draw_player(
     player: PlayerState,
     is_own_player: bool,
     camera: CameraState,
+    game_area_rect: pygame.Rect,
 ) -> None:
     """Рисует игрока квадратом и добавляет короткую подпись."""
     rect = pygame.Rect(0, 0, PLAYER_SIZE, PLAYER_SIZE)
     screen_x, screen_y = camera.world_to_screen(player.x, player.y)
-    rect.center = (GAME_AREA_LEFT + screen_x, screen_y)
+    rect.center = (game_area_rect.left + screen_x, screen_y)
     pygame.draw.rect(screen, player_color(player, is_own_player), rect)
 
     if player.is_moving():
@@ -552,7 +603,7 @@ def draw_player(
             player.target_x or 0,
             player.target_y or 0,
         )
-        target = (GAME_AREA_LEFT + target_x, target_y)
+        target = (game_area_rect.left + target_x, target_y)
         pygame.draw.line(screen, TARGET_COLOR, rect.center, target, 1)
         pygame.draw.circle(screen, TARGET_COLOR, target, 4)
 
@@ -599,6 +650,7 @@ def draw_target_links(
     screen: pygame.Surface,
     state: ClientState,
     camera: CameraState,
+    game_area_rect: pygame.Rect,
 ) -> None:
     """Рисует пунктирные связи между игроками по выбранным целям."""
     for player in state.players.values():
@@ -615,18 +667,22 @@ def draw_target_links(
         draw_dashed_line(
             screen=screen,
             color=TARGET_COLOR,
-            start=(GAME_AREA_LEFT + start_x, start_y),
-            end=(GAME_AREA_LEFT + end_x, end_y),
+            start=(game_area_rect.left + start_x, start_y),
+            end=(game_area_rect.left + end_x, end_y),
             dash_length=TARGET_LINK_DASH_LENGTH,
             gap_length=TARGET_LINK_GAP_LENGTH,
         )
 
 
-def player_screen_rect(player: PlayerState, camera: CameraState) -> pygame.Rect:
+def player_screen_rect(
+    player: PlayerState,
+    camera: CameraState,
+    game_area_rect: pygame.Rect,
+) -> pygame.Rect:
     """Возвращает экранный прямоугольник игрока."""
     rect = pygame.Rect(0, 0, PLAYER_SIZE, PLAYER_SIZE)
     screen_x, screen_y = camera.world_to_screen(player.x, player.y)
-    rect.center = (GAME_AREA_LEFT + screen_x, screen_y)
+    rect.center = (game_area_rect.left + screen_x, screen_y)
     return rect
 
 
@@ -634,13 +690,14 @@ def pick_player_at_screen_position(
     state: ClientState,
     camera: CameraState,
     position: tuple[int, int],
+    game_area_rect: pygame.Rect,
 ) -> PlayerState | None:
     """Возвращает игрока под курсором, исключая текущего персонажа."""
     for player_id, player in reversed(list(state.players.items())):
         if player_id == state.your_id:
             continue
 
-        if player_screen_rect(player, camera).collidepoint(position):
+        if player_screen_rect(player, camera, game_area_rect).collidepoint(position):
             return player
 
     return None
@@ -651,6 +708,7 @@ def draw_hud(
     font: pygame.font.Font,
     state: ClientState,
     camera: CameraState,
+    game_area_rect: pygame.Rect,
 ) -> None:
     """Рисует служебную информацию и подсказки управления."""
     own_player = state.own_player()
@@ -677,7 +735,7 @@ def draw_hud(
     y = 8
     for line in lines:
         surface = font.render(line, True, TEXT_COLOR)
-        screen.blit(surface, (DEBUG_PANEL_WIDTH + 8, y))
+        screen.blit(surface, (game_area_rect.left + 8, y))
         y += surface.get_height() + 4
 
 
@@ -809,16 +867,17 @@ def draw_world(
     font: pygame.font.Font,
     state: ClientState,
     camera: CameraState,
+    game_area_rect: pygame.Rect,
 ) -> None:
     """Рисует текущее состояние мира в окне pygame."""
     screen.fill(BACKGROUND_COLOR)
     pygame.draw.rect(
         screen,
         BACKGROUND_COLOR,
-        pygame.Rect(GAME_AREA_LEFT, 0, GAME_AREA_WIDTH, WINDOW_HEIGHT),
+        game_area_rect,
     )
-    draw_grid(screen, camera)
-    draw_target_links(screen, state, camera)
+    draw_grid(screen, camera, game_area_rect)
+    draw_target_links(screen, state, camera, game_area_rect)
 
     for player_id, player in state.players.items():
         draw_player(
@@ -827,9 +886,10 @@ def draw_world(
             player=player,
             is_own_player=player_id == state.your_id,
             camera=camera,
+            game_area_rect=game_area_rect,
         )
 
-    draw_hud(screen, font, state, camera)
+    draw_hud(screen, font, state, camera, game_area_rect)
 
 
 async def send_packet(writer: asyncio.StreamWriter, packet: bytes) -> None:
@@ -864,6 +924,7 @@ async def handle_pygame_event(
     writer: asyncio.StreamWriter,
     state: ClientState,
     camera: CameraState,
+    game_area_rect: pygame.Rect,
 ) -> bool:
     """Обрабатывает событие pygame и возвращает признак выхода."""
     if event.type == pygame.QUIT:
@@ -892,7 +953,7 @@ async def handle_pygame_event(
             return False
 
         if event.key == pygame.K_c:
-            camera.center_on_player(state.own_player())
+            camera.center_on_player(state.own_player(), game_area_rect.width)
             return False
 
         if state.status != STATUS_CONNECTED:
@@ -910,7 +971,12 @@ async def handle_pygame_event(
         if state.status != STATUS_CONNECTED:
             return False
 
-        hovered_player = pick_player_at_screen_position(state, camera, event.pos)
+        hovered_player = pick_player_at_screen_position(
+            state,
+            camera,
+            event.pos,
+            game_area_rect,
+        )
         modifiers = pygame.key.get_mods()
         is_shift_pressed = bool(modifiers & pygame.KMOD_SHIFT)
 
@@ -942,10 +1008,13 @@ async def handle_pygame_event(
                 )
             return False
 
-        if event.pos[0] < GAME_AREA_LEFT or event.pos[0] >= GAME_AREA_RIGHT:
+        if not game_area_rect.collidepoint(event.pos):
             return False
 
-        x, y = camera.screen_to_world(event.pos[0] - GAME_AREA_LEFT, event.pos[1])
+        x, y = camera.screen_to_world(
+            event.pos[0] - game_area_rect.left,
+            event.pos[1],
+        )
         movement = MOVEMENT_WALK if is_shift_pressed else DEFAULT_MOVEMENT
         await send_packet_with_debug(
             writer,
@@ -1096,6 +1165,52 @@ async def prompt_player_name() -> str | None:
         pygame.quit()
 
 
+def positive_int(raw_value: str) -> int:
+    """Разбирает положительное целое число из аргумента командной строки."""
+    value = int(raw_value)
+
+    if value <= 0:
+        raise argparse.ArgumentTypeError("value must be positive")
+
+    return value
+
+
+def ip_address_value(raw_value: str) -> str:
+    """Проверяет, что аргумент командной строки является корректным IP-адресом."""
+    try:
+        return str(ipaddress.ip_address(raw_value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("host must be a valid IP address") from error
+
+
+def port_value(raw_value: str) -> int:
+    """Проверяет, что аргумент командной строки является допустимым TCP-портом."""
+    value = int(raw_value)
+
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError("port must be in range 1..65535")
+
+    return value
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Создает парсер аргументов командной строки pygame-клиента."""
+    parser = argparse.ArgumentParser(
+        description="Запускает pygame TCP-клиент.",
+    )
+    parser.add_argument("--host", type=ip_address_value, required=True)
+    parser.add_argument("--port", type=port_value, required=True)
+    return parser
+
+
+def config_from_args(args: argparse.Namespace) -> ClientConfig:
+    """Создает настройки клиента из аргументов командной строки."""
+    return ClientConfig(
+        host=args.host,
+        port=args.port,
+    )
+
+
 async def pygame_loop(
     writer: asyncio.StreamWriter,
     state: ClientState,
@@ -1115,15 +1230,28 @@ async def pygame_loop(
     try:
         while running:
             delta_seconds = clock.tick(CLIENT_FPS) / 1000
+            current_game_area_rect = game_area_rect(state)
+            clamp_mouse_to_game_area(current_game_area_rect)
 
             for event in pygame.event.get():
-                if await handle_pygame_event(event, writer, state, camera):
+                if await handle_pygame_event(
+                    event,
+                    writer,
+                    state,
+                    camera,
+                    current_game_area_rect,
+                ):
                     running = False
 
-            camera.center_on_player_once(state.own_player())
-            camera.tick(delta_seconds)
+            current_game_area_rect = game_area_rect(state)
+            clamp_mouse_to_game_area(current_game_area_rect)
+            camera.center_on_player_once(
+                state.own_player(),
+                current_game_area_rect.width,
+            )
+            camera.tick(delta_seconds, current_game_area_rect)
             state.tick(delta_seconds)
-            draw_world(screen, font, state, camera)
+            draw_world(screen, font, state, camera, current_game_area_rect)
             draw_debug_panels(screen, debug_font, state)
             draw_crosshair_cursor(screen)
             pygame.display.flip()
@@ -1134,7 +1262,9 @@ async def pygame_loop(
 
 
 async def main() -> None:
-    """Подключается к серверу и запускает pygame-клиент."""
+    """Разбирает CLI-аргументы и запускает pygame-клиент."""
+    parser = build_arg_parser()
+    config = config_from_args(parser.parse_args())
     player_name = await prompt_player_name()
 
     if player_name is None:
@@ -1144,8 +1274,8 @@ async def main() -> None:
     state.set_player_name(player_name)
     state.status = STATUS_CONNECTING
     reader, writer = await asyncio.open_connection(
-        SERVER_HOST,
-        SERVER_PORT,
+        config.host,
+        config.port,
     )
     state.status = STATUS_WAITING_FOR_WORLD
     await send_packet_with_debug(writer, build_set_name_packet(player_name), state)

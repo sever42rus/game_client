@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import ipaddress
 import random
 import string
 from dataclasses import dataclass
@@ -13,14 +14,10 @@ from shared.protocol import (
     read_server_packet,
 )
 
-
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 9000
-DEFAULT_BOT_COUNT = 300
 DEFAULT_MIN_COORDINATE = -10000
 DEFAULT_MAX_COORDINATE = 10000
-DEFAULT_MIN_DELAY = 0.01
-DEFAULT_MAX_DELAY = 0.01
+DEFAULT_MIN_DELAY = 1
+DEFAULT_MAX_DELAY = 10
 DEFAULT_CONNECT_DELAY = 0.02
 MOVEMENT_RUN = "run"
 MOVEMENT_WALK = "walk"
@@ -183,6 +180,24 @@ def positive_int(raw_value: str) -> int:
     return value
 
 
+def ip_address_value(raw_value: str) -> str:
+    """Проверяет, что аргумент командной строки является корректным IP-адресом."""
+    try:
+        return str(ipaddress.ip_address(raw_value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("host must be a valid IP address") from error
+
+
+def port_value(raw_value: str) -> int:
+    """Проверяет, что аргумент командной строки является допустимым TCP-портом."""
+    value = int(raw_value)
+
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError("port must be in range 1..65535")
+
+    return value
+
+
 def positive_float(raw_value: str) -> float:
     """Разбирает положительное дробное число из аргумента командной строки."""
     value = float(raw_value)
@@ -198,9 +213,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Запускает TCP-ботов с хаотичным движением.",
     )
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=positive_int, default=DEFAULT_PORT)
-    parser.add_argument("--count", type=positive_int, default=DEFAULT_BOT_COUNT)
+    parser.add_argument("--host", type=ip_address_value, required=True)
+    parser.add_argument("--port", type=port_value, required=True)
+    parser.add_argument("--count", type=positive_int, required=True)
     parser.add_argument(
         "--min-coordinate",
         type=int,
