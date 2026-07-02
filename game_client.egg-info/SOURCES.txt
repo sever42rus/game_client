@@ -1,0 +1,13 @@
+pyproject.toml
+bot/__init__.py
+bot/chaos_bots.py
+client/__init__.py
+client/main.py
+game_client.egg-info/PKG-INFO
+game_client.egg-info/SOURCES.txt
+game_client.egg-info/dependency_links.txt
+game_client.egg-info/entry_points.txt
+game_client.egg-info/requires.txt
+game_client.egg-info/top_level.txt
+shared/__init__.py
+shared/protocol.py
